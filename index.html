@@ -223,7 +223,9 @@ aside{padding:12px 16px 16px}.panelhead{padding-bottom:8px;margin-bottom:12px}
 <p>FFT 点数支持 64 至 2,097,152，位数为 1 至 32。交织通道数应为采样通道数的整数倍。输入频率按原程序调整到奇数频点，实际频率为 (2 × round(Fin / Fs × N / 2) + 1) × Fs / N。高于奈奎斯特频率的分量会折叠。</p>
 <p>HD2 至 HD5 均以满量程为基准。噪声与失调的单位是 LSB，增益失配为相对标准差，采样时刻失配为相对采样周期 Ts 的标准差。RJ 为随机抖动标准差，PJ 为正弦抖动峰值。</p>
 <h3>频谱与动态性能</h3>
-<p>频谱为对称 Hann 窗校正后的单边幅度谱，单位 dBFS。基波与谐波标记为积分功率，悬停显示单个频点的幅值。程序按原算法将直流区以外的最强分量判作基波，扣除 HD2 至 HD5 计算 SNR。ENOB 按满量程折算。</p>
+<p>频谱为对称 Hann 窗校正后的单边幅度谱，单位 dBFS。悬停显示单个频点的幅值。基波按实际相干频率提取，谐波与杂散按峰值及相邻两点的功率之和计算。</p>
+<p>SFDR 为基波与最强杂散的功率差，包含谐波。计算时先从采样序列中扣除直流和基波，再加 Hann 窗搜索杂散。基波两侧不设固定排除带。频偏小于 Δf = Fs / N 时，建议增加 FFT 点数以分辨边带。</p>
+<p>SINAD 计入全部残余功率，SNR 再扣除 HD2 至 HD5。ENOB 按满量程折算。</p>
 <p>所有计算在本机进行。波形 CSV 仅含一列有符号码值，在 MATLAB 中可用 <code>dout = readmatrix('dout.csv').';</code> 还原行向量。</p>
 </template>
 <script id="worker" type="text/plain">'use strict';
@@ -291,70 +293,92 @@ function transform(x){
   return [a,b];
 }
 function analyze(p,codes){
-  const {n,bits,fs}=p, full=2**(bits-1), half=Math.floor(n/2);
-  const x=new F(n);
-  let mean=0,lo=Infinity,hi=-Infinity;
-  for(let k=0;k<n;k++){
-    const s=codes[k];mean+=s;lo=Math.min(lo,s);hi=Math.max(hi,s);
-    x[k]=s/full*(.5-.5*Math.cos(tau*k/(n-1)));
+  const {n,bits,fs}=p,full=2**(bits-1),half=Math.floor(n/2);
+  const fold=k=>Math.min(k%n,n-k%n);
+  const carrier=fold(p.bin??Math.round(p.fin/fs*n));
+  if(!carrier||carrier===n/2)throw Error('基波折叠到直流或奈奎斯特频率，请调整信号频率。');
+  const db=v=>v>0?10*Math.log10(v):-Infinity;
+  const tone=(bin,power)=>({power,bin,freq:bin*fs/n,level:db(power)});
+
+  // The simulator generates a coherent carrier. Project only that Fourier
+  // component out of the unwindowed record, preserving adjacent FFT bins.
+  const phase=i=>tau*((carrier*i)%n)/n;
+  const win=i=>.5-.5*Math.cos(tau*i/(n-1));
+  let mean=0,lo=Infinity,hi=-Infinity,cosine=0,sine=0;
+  for(let i=0;i<n;i++){
+    const s=codes[i],a=phase(i);
+    mean+=s;lo=Math.min(lo,s);hi=Math.max(hi,s);
+    cosine+=s*Math.cos(a);sine+=s*Math.sin(a);
   }
   if(hi===lo)throw Error('输出为常量，无法分析频谱。请调整信号频率或功率。');
-  const [re,im]=transform(x), bins=new F(half), pow=new F(n);
-  const span=Math.max(1,Math.floor(.001*n)), guard=Math.max(4*span,Math.floor(.005*n));
-  const norm=2/n/Math.sqrt(.375),db=v=>v>0?10*Math.log10(v):-Infinity;
-  let carrier=span,total=0,dc=0;
-  for(let k=0;k<n;k++){
-    const mag=Math.hypot(re[k],im[k])*norm;
-    pow[k]=mag*mag;
-    if(k<half){
-      bins[k]=20*Math.log10(mag+1e-19);total+=pow[k];
-      if(k<span)dc+=pow[k];else if(pow[k]>pow[carrier])carrier=k;
-    }
-  }
-  const low=carrier<=2*span;
-  carrier=Math.max(carrier,span*2);
-  const masked=new Set();
-  function integrate(center,width,hd=false){
-    let power=0,weighted=0;
-    for(let k=Math.max(0,center-width);k<=center+width;k++){
-      if(hd){
-        if(Math.abs(k-carrier)<=guard || masked.has(k))continue;
-        masked.add(k);
+  mean/=n;cosine*=2/n;sine*=2/n;
+  const signal=tone(carrier,(cosine*cosine+sine*sine)/(full*full));
+  if(signal.power<1e-28)throw Error('指定频点没有可测基波，请调整输入参数。');
+
+  // Keep the original Hann display. Use a separate residual spectrum for
+  // measurements, without a frequency exclusion band around the fundamental.
+  function spectrum(residual){
+    const x=new F(n);
+    for(let i=0;i<n;i++){
+      let value=codes[i];
+      if(residual){
+        const a=phase(i);
+        value-=mean+cosine*Math.cos(a)+sine*Math.sin(a);
       }
+      x[i]=value/full*win(i);
+    }
+    const [re,im]=transform(x),out=new F(residual?half+1:half);
+    const norm=2/n/Math.sqrt(.375);
+    for(let k=0;k<out.length;k++){
+      const mag=Math.hypot(re[k],im[k])*norm;
+      // Symmetric Hann window energy is 3(N-1)/8. DC and Nyquist
+      // each correspond to one bin, unlike interior conjugate pairs.
+      out[k]=residual?mag*mag*n/(n-1)*(k===0||2*k===n ? .5 : 1):20*Math.log10(mag+1e-19);
+    }
+    return out;
+  }
+  const bins=spectrum(false),pow=spectrum(true);
+  let nd=0;
+  for(const v of pow)nd+=v;
+  function integrate(center,used){
+    let power=0,weighted=0;
+    for(let k=Math.max(0,center-1);k<=Math.min(half,center+1);k++){
+      if(used?.has(k))continue;
+      used?.add(k);
       power+=pow[k];weighted+=pow[k]*k;
     }
-    const bin=power?weighted/power:center;
-    return {power,bin,freq:bin*fs/n,level:db(power)};
+    return tone(power?weighted/power:center,power);
   }
-  const signal=integrate(carrier,span),harmonics=[];
-  if(!signal.power)throw Error('无法识别基波，请调整输入参数。');
+  const harmonics=[],masked=new Set();
   let distortion=0;
   for(let j=2;j<=5;j++){
-    const pos=Math.round(signal.bin*j)%n;
-    const h=integrate(Math.min(pos,n-pos),1,true);
-    distortion+=h.power; harmonics.push(h);
+    const pos=fold(carrier*j);
+    const h=pos===0||pos===carrier?tone(pos,0):integrate(pos,masked);
+    harmonics.push(h);distortion+=h.power;
   }
-  const spurs=[],skip=new Set();
+  // Rank local peaks by three-bin power, including harmonics. Samples
+  // already accounted for by the largest spur must not become new spurs.
+  const spurs=[],taken=new Set();
   for(let j=0;j<8;j++){
-    let peak=-1;
-    for(let k=20;k<half;k++){
-      if(Math.abs(k-carrier)<=guard || (peak>=0 && pow[k]<=pow[peak]) || skip.has(k))continue;
-      peak=k;
+    let peak=-1,best=0;
+    for(let k=1;k<=half;k++){
+      if(k===carrier||pow[k]<pow[k-1]||(k<half&&pow[k]<=pow[k+1]))continue;
+      const power=pow[k-1]+pow[k]+(k<half?pow[k+1]:0);
+      if(power<=best||taken.has(k))continue;
+      peak=k;best=power;
     }
     if(peak<0)break;
-    const s=integrate(peak,1);spurs.push(s);
-    const mid=Math.round(s.bin);
-    skip.add(mid-1).add(mid).add(mid+1);
+    spurs.push(integrate(peak));
+    for(let k=peak-2;k<=peak+2;k++)taken.add(k);
   }
-  spurs.sort((a,b)=>b.power-a.power);
-  const nd=total-signal.power-dc, noise=nd-distortion;
+  const noise=nd-distortion;
   const ratio=v=>v>0?signal.level-db(v):NaN;
   const snr=ratio(noise),sinad=ratio(nd),sfdr=ratio(spurs[0]?.power);
-  const warning=low||carrier+span>=half?'基波靠近直流或奈奎斯特频率，积分区间可能重叠，指标仅供参考。':
+  const warning=p.pj>0&&p.pjf*1e6<fs/n?'PJ 频率小于一个 FFT 频点，边带可能无法分辨。请增加 FFT 点数。':
     noise<=0?'可分辨噪声功率不足，部分指标无法计算。':'';
   return {codes,bins,signal,harmonics,spurs,snr,sinad,sfdr,enob:(sinad-signal.level-1.76)/6.02,
     thd:db(distortion)-signal.level,nsd:signal.level-snr-db(fs/2),floor:db(noise)-db(n/2),
-    mean:mean/n,lo,hi,warning,p};
+    mean,lo,hi,warning,p};
 }
 if(typeof self!=='undefined')self.onmessage=({data:p})=>{
   try{
@@ -514,7 +538,12 @@ $('#more').onclick=()=>{
  dialog('详细指标'+(dirty?' · 上次生成':''),'<p>'+r.p.bits+' bit　'+fmtHz(r.p.fs)+' 采样率　'+r.p.n+' 点</p>'+
  '<table><thead>'+rows(['指标','dBc','dBFS'])+'</thead><tbody>'+
  ['SNR','SINAD','SFDR','THD'].map(k=>{const v=r[k.toLowerCase()];return rows([k,num(v),num(k==='THD'?v+r.signal.level:v-r.signal.level)])}).join('')+
- '</tbody></table><p>噪声谱密度　'+num(r.nsd)+' dBFS/Hz<br>噪声底　'+num(r.floor)+' dBFS<br>平均失调　'+num(r.mean,4)+' LSB<br>码值范围　'+r.lo+' 至 '+r.hi+'</p><h3>最大杂散</h3><table><thead>'+rows(['序号','频率 (MHz)','功率 (dBFS)'])+'</thead><tbody>'+r.spurs.map((s,i)=>rows([i+1,num(s.freq/1e6,4),num(s.level)])).join('')+'</tbody></table>');
+ '</tbody></table><p>噪声谱密度　'+num(r.nsd)+' dBFS/Hz<br>噪声底　'+num(r.floor)+' dBFS<br>平均失调　'+num(r.mean,4)+' LSB<br>码值范围　'+r.lo+' 至 '+r.hi+'</p><h3>最大杂散</h3>'+
+ '<p>基波 '+fmtHz(r.signal.freq)+'，频偏相对基波计算。第一行用于计算 SFDR。</p>'+
+ '<table><thead>'+rows(['频率 (MHz)','频偏 (MHz)','功率 (dBFS)'])+'</thead><tbody>'+r.spurs.map(s=>{
+   const offset=(s.freq-r.signal.freq)/1e6;
+   return rows([num(s.freq/1e6,4),(offset>0?'+':'')+num(offset,4),num(s.level)]);
+ }).join('')+'</tbody></table>');
 };
 
 
